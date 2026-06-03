@@ -3,6 +3,7 @@ import { X, ExternalLink, User, FileText, CheckSquare, Clock, Mail, Calendar, Ed
 import { STAGE_COLORS, STAGES } from '../data/mockData'
 import { formatDate, formatDateTime, relativeTime, deadlineCountdown } from '../utils/time'
 import { safeHref } from '../utils/url'
+import AppliedViaBadge from './AppliedViaBadge'
 
 const sectionStyle = {
   background: '#16161d',
@@ -120,7 +121,10 @@ export default function DetailDrawer({ app, onClose, onUpdate }) {
             {(app.company || '?')[0].toUpperCase()}
           </div>
           <div className="flex-1 min-w-0">
-            <h2 className="font-bold text-base leading-tight" style={{ color: '#e2e2e8' }}>{app.company}</h2>
+            <div className="flex items-center gap-2 min-w-0">
+              <h2 className="font-bold text-base leading-tight truncate" style={{ color: '#e2e2e8' }}>{app.company}</h2>
+              <AppliedViaBadge via={app.appliedVia} />
+            </div>
             {/* Inline-editable role */}
             <div className="mt-0.5">
               <InlineEdit

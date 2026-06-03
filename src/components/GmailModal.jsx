@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef } from 'react'
 import { X, Mail, Shield, Zap, RefreshCw, CheckCircle, XCircle, AlertCircle, ChevronRight, ChevronDown, Calendar } from 'lucide-react'
 import { STAGE_COLORS } from '../data/mockData'
+import AppliedViaBadge from './AppliedViaBadge'
+import { daysUntilDeadline, formatDate } from '../utils/time'
 
 const API = '/api/gmail'
 
@@ -379,9 +381,9 @@ function ResultsView({ results, emailCount, rawCount, skippedKnown, onApply, onC
 
 function DueDateBadge({ date }) {
   if (!date) return null
-  const d = new Date(date + 'T00:00:00')
-  const label = d.toLocaleDateString('en-AU', { day: 'numeric', month: 'short' })
-  const daysLeft = Math.ceil((d - new Date()) / 86400000)
+  const label = formatDate(date)
+  const daysLeft = daysUntilDeadline(date)
+  if (daysLeft == null) return null
   const expired = daysLeft < 0
   const urgent = !expired && daysLeft <= 3
   const color = expired ? '#6b7280' : urgent ? '#ef4444' : '#f59e0b'
@@ -398,7 +400,6 @@ function DueDateBadge({ date }) {
 function ResultRow({ result, index, checked, onToggle, unmatched }) {
   const [expanded, setExpanded] = useState(false)
   const emailCount = result.sourceEmails?.length ?? 1
-  const firstSubject = result.sourceEmails?.[0]?.subject ?? ''
 
   return (
     <div
@@ -416,6 +417,7 @@ function ResultRow({ result, index, checked, onToggle, unmatched }) {
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-sm font-semibold" style={{ color: '#e2e2e8' }}>{result.company}</span>
+            <AppliedViaBadge via={result.appliedVia} size="xs" />
             <ChevronRight size={12} style={{ color: '#6b6b84' }} />
             <StagePill stage={result.detectedStage} />
             <Badge confidence={result.confidence} />
@@ -461,7 +463,7 @@ function ResultRow({ result, index, checked, onToggle, unmatched }) {
 }
 
 // ─── Main modal ─────────────────────────────────────────────────────────────
-export default function GmailModal({ onClose, syncToken, profile, onConnected, onDisconnected, onSyncApply }) {
+export default function GmailModal({ onClose, syncToken, profile, onDisconnected, onSyncApply }) {
   const [view, setView] = useState('idle')
   const [results, setResults] = useState([])
   // Bumps every time a new sync completes so <ResultsView key=…> remounts and

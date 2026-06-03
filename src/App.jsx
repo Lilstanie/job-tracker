@@ -8,7 +8,7 @@ import PipelineView from './components/PipelineView'
 import AddApplicationModal from './components/AddApplicationModal'
 import DetailDrawer from './components/DetailDrawer'
 import GmailModal from './components/GmailModal'
-import { useApplications } from './hooks/useApplications'
+import { useApplications, _setStorageErrorListener } from './hooks/useApplications'
 import { filterApplications } from './utils/filterApplications'
 
 const API = '/api/gmail'
@@ -40,6 +40,14 @@ export default function App() {
   useEffect(() => () => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
   }, [])
+
+  // Surface localStorage failures (quota / private mode) as a toast instead
+  // of silently losing user state. Hook is global per-module so registering
+  // once on mount is enough.
+  useEffect(() => {
+    _setStorageErrorListener(msg => showToast(msg))
+    return () => _setStorageErrorListener(null)
+  }, [showToast])
 
   const filteredApps = useMemo(() => {
     return filterApplications(applications, filter)
@@ -189,6 +197,9 @@ export default function App() {
           payload.nextStep = { text: stepText, due: r.dueDate }
         }
         if (r.assessmentStatus) payload.assessmentStatus = r.assessmentStatus
+        // Backfill appliedVia onto an existing match if classifier just learned
+        // the application was routed through SEEK (or another channel).
+        if (r.appliedVia) payload.appliedVia = r.appliedVia
         updateApplication(r.appId, payload)
         updated++
       } else {
@@ -210,6 +221,7 @@ export default function App() {
           ...(history ? { history } : {}),
           ...(r.dueDate ? { deadline: r.dueDate, nextStep: { text: stepText, due: r.dueDate } } : {}),
           ...(r.assessmentStatus ? { assessmentStatus: r.assessmentStatus } : {}),
+          ...(r.appliedVia ? { appliedVia: r.appliedVia } : {}),
         })
         added++
       }
@@ -223,7 +235,10 @@ export default function App() {
       try {
         const existing = JSON.parse(localStorage.getItem('trackr-synced-ids') || '[]')
         localStorage.setItem('trackr-synced-ids', JSON.stringify([...new Set([...existing, ...newSyncedIds])]))
-      } catch {}
+      } catch {
+        // localStorage may be full or corrupt — drop the persistence step;
+        // worst case those email IDs re-surface on next sync and dedupe handles it.
+      }
     }
 
     const parts = []
@@ -436,7 +451,7 @@ export default function App() {
               />
             )
           ) : (
-            <PipelineView applications={applications} />
+            <PipelineView applications={applications} onMove={moveStage} />
           )}
         </div>
       </div>
@@ -450,7 +465,6 @@ export default function App() {
           onClose={() => setShowGmail(false)}
           syncToken={syncToken}
           profile={gmailProfile}
-          onConnected={token => { setSyncToken(token); if (token) localStorage.setItem('gmailSyncToken', token) }}
           onDisconnected={handleDisconnect}
           onSyncApply={handleSyncApply}
         />

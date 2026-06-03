@@ -1,11 +1,46 @@
-import { useMemo } from 'react'
-import { formatDate } from '../utils/time'
+import { useMemo, useState, useCallback } from 'react'
+import { formatDate, daysUntilDeadline } from '../utils/time'
 import { STAGE_COLORS } from '../data/mockData'
+import AppliedViaBadge from './AppliedViaBadge'
 
 const PROG = ['Applied', 'Online Assessment', 'Video Interview', 'Assessment Centre', 'Offer']
 const SHORT = ['Applied', 'OA', 'Interview', 'AC', 'Offer']
 const COLORS = ['#6b7280', '#3b82f6', '#6c63ff', '#a855f7', '#22c55e']
 const STALE_THRESHOLD_DAYS = 14
+// Stuck >= 45 days at "Applied" is treated as ghosted: hidden from the action
+// queue by default but surfaced behind a toggle so the list stays actionable.
+const GHOSTED_THRESHOLD_DAYS = 45
+const URGENCY_RANK = { high: 3, medium: 2, normal: 1, low: 0 }
+const ACTION_QUEUE_LIMIT = 6
+const DISMISS_STORAGE_KEY = 'trackr-action-dismissed'
+const DISMISS_TTL_MS = 30 * 86400000
+
+function loadDismissed() {
+  if (typeof window === 'undefined') return {}
+  try {
+    const raw = window.localStorage.getItem(DISMISS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return {}
+    const now = Date.now()
+    const cleaned = {}
+    for (const [id, ts] of Object.entries(parsed)) {
+      if (typeof ts === 'number' && now - ts < DISMISS_TTL_MS) cleaned[id] = ts
+    }
+    return cleaned
+  } catch {
+    return {}
+  }
+}
+
+function saveDismissed(map) {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(DISMISS_STORAGE_KEY, JSON.stringify(map))
+  } catch {
+    // localStorage unavailable (private mode / quota) — silently ignore.
+  }
+}
 
 function getMaxIdx(app) {
   let max = 0
@@ -82,7 +117,6 @@ function SankeyChart({ reached, total }) {
         const dropH = bh[i] - fh             // leftover height = dropout
         if (dropH <= 0) return null
         const x0 = xs[i] + NODE_W
-        const x1 = x0 + 28
         const yTop = TOP + fh
         const yBot = TOP + bh[i]
         const cp = x0 + 16
@@ -165,7 +199,7 @@ function KPI({ label, value, sub, color = '#e2e2e8' }) {
   )
 }
 
-function ActionItem({ title, meta, urgency = 'normal' }) {
+function ActionItem({ title, meta, urgency = 'normal', extraCount = 0, onDismiss, onMarkRejected }) {
   const tone = urgency === 'high'
     ? { bg: '#ef444415', border: '#ef444460', text: '#f87171' }
     : urgency === 'medium'
@@ -174,24 +208,70 @@ function ActionItem({ title, meta, urgency = 'normal' }) {
 
   return (
     <div
-      className="rounded-lg px-3 py-2.5"
+      className="rounded-lg px-3 py-2.5 group"
       style={{ background: '#1e1e28', border: '1px solid #2a2a38' }}
     >
       <div className="flex items-start justify-between gap-3">
-        <p className="text-sm font-medium leading-snug" style={{ color: '#e2e2e8' }}>{title}</p>
-        <span
-          className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full shrink-0"
-          style={{ background: tone.bg, border: `1px solid ${tone.border}`, color: tone.text }}
-        >
-          {urgency}
-        </span>
+        <p className="text-sm font-medium leading-snug min-w-0" style={{ color: '#e2e2e8' }}>{title}</p>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <span
+            className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full"
+            style={{ background: tone.bg, border: `1px solid ${tone.border}`, color: tone.text }}
+          >
+            {urgency}
+          </span>
+          {onDismiss && (
+            <button
+              type="button"
+              onClick={onDismiss}
+              title="Dismiss for 30 days"
+              aria-label="Dismiss action"
+              className="text-base leading-none w-5 h-5 flex items-center justify-center rounded opacity-50 hover:opacity-100"
+              style={{ background: 'transparent', color: '#9ca3af', border: 'none', cursor: 'pointer' }}
+            >
+              ×
+            </button>
+          )}
+        </div>
       </div>
-      <p className="text-xs mt-1" style={{ color: '#6b6b84' }}>{meta}</p>
+      <div className="flex items-center justify-between gap-3 mt-1">
+        <p className="text-xs min-w-0" style={{ color: '#6b6b84' }}>
+          {meta}{extraCount > 0 && (
+            <span style={{ color: '#9ca3af' }}> · +{extraCount} more</span>
+          )}
+        </p>
+        {onMarkRejected && (
+          <button
+            type="button"
+            onClick={onMarkRejected}
+            title="Mark as Rejected"
+            className="text-[10px] font-medium px-2 py-0.5 rounded shrink-0 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+            style={{ background: '#ef444418', color: '#f87171', border: '1px solid #ef444440', cursor: 'pointer' }}
+          >
+            Mark rejected
+          </button>
+        )}
+      </div>
     </div>
   )
 }
 
-export default function PipelineView({ applications }) {
+export default function PipelineView({ applications, onMove }) {
+  const [showGhosted, setShowGhosted] = useState(false)
+  const [dismissed, setDismissed] = useState(loadDismissed)
+
+  const dismiss = useCallback((id) => {
+    setDismissed(prev => {
+      const next = { ...prev, [id]: Date.now() }
+      saveDismissed(next)
+      return next
+    })
+  }, [])
+
+  const handleMarkRejected = useCallback((appId) => {
+    if (typeof onMove === 'function') onMove(appId, 'Rejected')
+  }, [onMove])
+
   const stats = useMemo(() => {
     const total = applications.length
     if (!total) return null
@@ -212,13 +292,16 @@ export default function PipelineView({ applications }) {
     const viPending = applications.filter(a => a.stage === 'Video Interview' && a.assessmentStatus !== 'completed').length
     const viDone = applications.filter(a => a.stage === 'Video Interview' && a.assessmentStatus === 'completed').length
 
-    // Upcoming deadlines (next 14 days)
+    // Upcoming deadlines (next 14 days). `now` is intentionally read at every
+    // render so countdown/stale badges stay fresh — `useMemo` already gates
+    // recomputation on `applications`/state changes.
+    // eslint-disable-next-line react-hooks/purity
     const now = Date.now()
     const upcoming = applications
       .filter(a => a.deadline && a.stage !== 'Rejected')
-      .map(a => ({ ...a, deadlineTs: new Date(a.deadline).getTime() }))
-      .filter(a => a.deadlineTs >= now && a.deadlineTs <= now + 14 * 86400000)
-      .sort((a, b) => a.deadlineTs - b.deadlineTs)
+      .map(a => ({ ...a, daysLeft: daysUntilDeadline(a.deadline) }))
+      .filter(a => a.daysLeft != null && a.daysLeft >= 0 && a.daysLeft <= 14)
+      .sort((a, b) => a.daysLeft - b.daysLeft)
 
     const stageDurations = PROG.slice(0, -1).map(stage => {
       const durations = applications
@@ -259,20 +342,57 @@ export default function PipelineView({ applications }) {
       .filter(Boolean)
       .sort((a, b) => b.daysInStage - a.daysInStage)
 
-    const actionQueue = [
-      ...upcoming.slice(0, 3).map(a => ({
+    // Apps stuck a long time at "Applied" are likely ghosted — by default we
+    // hide them from the action queue so the queue stays signal-rich.
+    const isGhosted = (a) => a.stage === 'Applied' && a.daysInStage >= GHOSTED_THRESHOLD_DAYS
+    const ghostedCount = staleApps.filter(isGhosted).length
+    const visibleStale = showGhosted ? staleApps : staleApps.filter(a => !isGhosted(a))
+
+    const rawItems = [
+      ...upcoming.map(a => ({
         id: `deadline-${a.id}`,
-        urgency: Math.ceil((a.deadlineTs - now) / 86400000) <= 3 ? 'high' : 'medium',
+        appId: a.id,
+        company: a.company,
+        type: 'deadline',
+        urgency: a.daysLeft <= 3 ? 'high' : 'medium',
         title: `${a.company}: deadline approaching`,
-        meta: `${a.stage} · due ${formatDate(a.deadline)}`
+        meta: `${a.stage} · due ${formatDate(a.deadline)}`,
+        // Smaller sortKey wins (sooner deadline = more urgent).
+        sortKey: a.daysLeft,
       })),
-      ...staleApps.slice(0, 3).map(a => ({
+      ...visibleStale.map(a => ({
         id: `stale-${a.id}`,
+        appId: a.id,
+        company: a.company,
+        type: 'stale',
         urgency: a.daysInStage >= 21 ? 'high' : 'medium',
         title: `${a.company}: no stage movement`,
-        meta: `${a.stage} · stuck for ${a.daysInStage} days`
+        meta: `${a.stage} · stuck for ${a.daysInStage} days`,
+        // Negative so longer-stuck items sort first.
+        sortKey: -a.daysInStage,
       })),
-    ].slice(0, 6)
+    ].filter(item => !dismissed[item.id])
+
+    // Group items by company so two Citadel deadlines collapse into one entry
+    // with a "+N more" tail instead of dominating the queue.
+    const byCompany = new Map()
+    for (const item of rawItems) {
+      const key = (item.company || '').toLowerCase().trim() || `__app_${item.appId}`
+      if (!byCompany.has(key)) byCompany.set(key, [])
+      byCompany.get(key).push(item)
+    }
+    const sortItems = (a, b) => {
+      const u = URGENCY_RANK[b.urgency] - URGENCY_RANK[a.urgency]
+      if (u !== 0) return u
+      return a.sortKey - b.sortKey
+    }
+    const grouped = []
+    for (const items of byCompany.values()) {
+      items.sort(sortItems)
+      grouped.push({ ...items[0], extraCount: items.length - 1 })
+    }
+    grouped.sort(sortItems)
+    const actionQueue = grouped.slice(0, ACTION_QUEUE_LIMIT)
 
     return {
       total,
@@ -290,9 +410,10 @@ export default function PipelineView({ applications }) {
       stageDurations,
       bottleneck,
       staleApps,
+      ghostedCount,
       actionQueue,
     }
-  }, [applications])
+  }, [applications, dismissed, showGhosted])
 
   if (!stats) {
     return (
@@ -319,6 +440,7 @@ export default function PipelineView({ applications }) {
     stageDurations,
     bottleneck,
     staleApps,
+    ghostedCount,
     actionQueue,
   } = stats
 
@@ -471,7 +593,9 @@ export default function PipelineView({ applications }) {
           <div className="p-4 flex flex-col gap-2.5" style={{ background: '#1e1e28' }}>
             {actionQueue.length === 0 ? (
               <p className="text-sm" style={{ color: '#6b6b84' }}>
-                No urgent actions right now. Keep applying and tracking updates.
+                {ghostedCount > 0 && !showGhosted
+                  ? `No active actions. ${ghostedCount} likely-ghosted application${ghostedCount > 1 ? 's are' : ' is'} hidden.`
+                  : 'No urgent actions right now. Keep applying and tracking updates.'}
               </p>
             ) : (
               actionQueue.map(item => (
@@ -480,8 +604,21 @@ export default function PipelineView({ applications }) {
                   title={item.title}
                   meta={item.meta}
                   urgency={item.urgency}
+                  extraCount={item.extraCount}
+                  onDismiss={() => dismiss(item.id)}
+                  onMarkRejected={typeof onMove === 'function' ? () => handleMarkRejected(item.appId) : undefined}
                 />
               ))
+            )}
+            {ghostedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowGhosted(s => !s)}
+                className="text-xs mt-1 self-start px-2 py-1 rounded"
+                style={{ background: 'transparent', color: '#9ca3af', border: '1px solid #2a2a38', cursor: 'pointer' }}
+              >
+                {showGhosted ? 'Hide' : 'Show'} {ghostedCount} likely-ghosted (Applied {GHOSTED_THRESHOLD_DAYS}+ days)
+              </button>
             )}
           </div>
         </div>
@@ -495,14 +632,18 @@ export default function PipelineView({ applications }) {
             Upcoming Deadlines — next 14 days
           </div>
           {upcoming.map((a, i) => {
-            const daysLeft = Math.ceil((a.deadlineTs - Date.now()) / 86400000)
+            // eslint-disable-next-line react-hooks/purity
+            const daysLeft = a.daysLeft
             const urgent = daysLeft <= 3
             return (
               <div key={a.id}
                 className="flex items-center gap-4 px-5 py-3"
                 style={{ background: '#1e1e28', borderBottom: i < upcoming.length - 1 ? '1px solid #2a2a38' : 'none' }}>
                 <div className="flex-1 min-w-0">
-                  <span className="text-sm font-medium truncate block" style={{ color: '#e2e2e8' }}>{a.company}</span>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-sm font-medium truncate" style={{ color: '#e2e2e8' }}>{a.company}</span>
+                    <AppliedViaBadge via={a.appliedVia} size="xs" />
+                  </div>
                   {a.role && <span className="text-xs truncate block" style={{ color: '#6b6b84' }}>{a.role}</span>}
                 </div>
                 <span className="text-xs px-2 py-0.5 rounded-full shrink-0"

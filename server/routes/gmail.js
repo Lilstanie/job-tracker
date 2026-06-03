@@ -140,12 +140,18 @@ router.post('/sync', async (req, res) => {
       ...(debug ? { debugPayload: { fetchedEmails: emails, classifiedResults: results } } : {}),
     })
   } catch (err) {
-    console.error('[gmail/sync]', err.message)
+    // Log full detail server-side, but never echo Google/SDK error text back
+    // to the browser — those messages can contain internal IDs, stack traces,
+    // or hints about infrastructure (info-disclosure risk).
+    console.error('[gmail/sync]', err)
     if (err.message?.includes('invalid_grant') || err.status === 401) {
       await deleteSession(syncToken)
-      return res.status(401).json({ error: 'Gmail session expired — please reconnect.' })
+      return res.status(401).json({ error: 'Gmail session expired — please reconnect.', code: 'session_expired' })
     }
-    res.status(500).json({ error: err.message })
+    if (err.code === 429 || err.status === 429 || /rateLimitExceeded|userRateLimitExceeded/i.test(err.message ?? '')) {
+      return res.status(429).json({ error: 'Gmail rate limit hit — try again in a minute.', code: 'rate_limited' })
+    }
+    res.status(500).json({ error: 'Sync failed. Check server logs for details.', code: 'sync_failed' })
   }
 })
 

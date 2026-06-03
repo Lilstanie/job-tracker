@@ -135,21 +135,46 @@ function detectStage(subject, snippet) {
   return { stage: 'Applied', confidence: 'low' }
 }
 
+// Selectively drop parenthetical qualifiers. Locations / dates / single
+// proper-noun qualifiers are stripped because they don't differentiate the
+// role itself; multi-word specialisations (slash-separated, ampersand,
+// comma-separated lists) are kept because they ARE the role detail (e.g.
+// "IT Support Officer (Service Desk / Systems / User Support)").
+function stripQualifierParens(text) {
+  return text.replace(/\(([^)]*)\)/g, (whole, inner) => {
+    const trimmed = inner.trim()
+    if (!trimmed) return ''
+    // Year / date qualifier: "(2026)", "(July 2025 start)", "(2026 intake)".
+    if (/^\d{4}\b/.test(trimmed)) return ''
+    if (/\b(?:start|intake|cohort)s?\b/i.test(trimmed) && /\d{4}|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(trimmed)) return ''
+    // Specialisation marker present → keep (slash / ampersand / multi-comma list).
+    if (/[/&]/.test(trimmed)) return whole
+    if ((trimmed.match(/,/g) || []).length >= 1) return whole
+    // Short proper-noun-style qualifier (likely city/region): strip.
+    // "Sydney", "New York", "AU", "APAC".
+    if (/^[A-Z][A-Za-z]*(?:\s+[A-Z][A-Za-z]*){0,2}$/.test(trimmed)) return ''
+    // Default: keep — risk of dropping role info outweighs the noise reduction.
+    return whole
+  })
+}
+
 function cleanRoleText(rawRole = '') {
   let role = rawRole
     .replace(/^reminder[:\s-]*/i, '')
     .replace(/^interview\s+complete\s*[-–—:]?.*$/i, '')
     .replace(/\bJR[-_\s]?\d+\b/gi, '') // remove req IDs like JR-10164745
-    .replace(/\([^)]*\)/g, '') // drop bracketed qualifiers for stable grouping
     .replace(/\binterview\s+with\s+[A-Za-z][A-Za-z0-9&.\- ]{1,30}$/i, '')
     .replace(/\s+at\s+[A-Za-z][A-Za-z0-9&.\- ]{1,30}$/i, '')
     .replace(/^application\s+outcome\s*[-–—:]?\s*/i, '')
     .replace(/^(our|the)\s+/i, '')
     .replace(/\b(application\s+(?:received|outcome|update|status)|thanks?\s+for\s+(?:your\s+)?application)\b/gi, '')
-    .replace(/\b(role|position)\b$/i, '')
+    // Strip trailing "job"/"role"/"position" noise — SEEK rejections sandwich
+    // the role between "interest in the <ROLE> job at <Company>" and the
+    // verbose connector survives upstream capture.
+    .replace(/\b(role|position|job)\b\s*$/i, '')
     .replace(/\s{2,}/g, ' ')
     .trim()
-  return role
+  return stripQualifierParens(role).replace(/\s{2,}/g, ' ').trim()
 }
 
 function cleanCompanyText(raw = '') {
@@ -204,7 +229,7 @@ function parseRawDate(raw) {
   const s = raw.trim().replace(/[,]/g, '')
 
   // DD/MM/YYYY or DD-MM-YYYY
-  const slashMatch = s.match(/^(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?$/)
+  const slashMatch = s.match(/^(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?$/)
   if (slashMatch) {
     const day = parseInt(slashMatch[1])
     const month = parseInt(slashMatch[2])
@@ -250,8 +275,10 @@ function parseRawDate(raw) {
 // Grab a date string that follows a deadline trigger word
 const DATE_CHUNK = String.raw`((?:(?:mon|tue|wed|thu|fri|sat|sun)\w*\s+)?(?:\d{1,2}(?:st|nd|rd|th)?\s+\w+|\w+\s+\d{1,2}(?:st|nd|rd|th)?)(?:\s+\d{4})?|\d{1,2}[\/\-]\d{1,2}(?:[\/\-]\d{2,4})?)`
 
+// `\bdue\b(?!\s+to\b)` avoids matching rejection boilerplate "due to high volume…"
+const DUE_WORD = String.raw`\bdue\b(?!\s+to\b)\s+`
 const DUE_TRIGGERS = [
-  new RegExp(`(?:due|by|before|deadline[:\\s]+|complete\\s+by|submit\\s+by|close[sd]?\\s+(?:on\\s+)?|expires?\\s+(?:on\\s+)?|respond\\s+by|assessment\\s+(?:due|close[sd]?)\\s+(?:on\\s+)?)${DATE_CHUNK}`, 'i'),
+  new RegExp(`(?:${DUE_WORD}|\\bby\\s+|\\bbefore\\s+|deadline[:\\s]+|complete\\s+by|submit\\s+by|close[sd]?\\s+(?:on\\s+)?|expires?\\s+(?:on\\s+)?|respond\\s+by|assessment\\s+(?:${DUE_WORD}|close[sd]?)\\s*(?:on\\s+)?)${DATE_CHUNK}`, 'i'),
   new RegExp(`(?:interview|assessment|meeting)\\s+(?:is\\s+)?(?:on|scheduled\\s+for|at)\\s+${DATE_CHUNK}`, 'i'),
   new RegExp(`\\bby\\s+${DATE_CHUNK}`, 'i'),
 ]
@@ -285,24 +312,53 @@ function parseRelativeDeadline(text, emailDate) {
   return null
 }
 
-const TZ_ABBR_OFFSETS = {
+// Bare abbreviations like CST / PST / SDT are ambiguous globally (e.g. CST =
+// US Central vs China Standard). Only trust unambiguous ones when no IANA hint.
+const UNAMBIGUOUS_TZ_ABBR_OFFSETS = {
   UTC: 0, GMT: 0,
   AEST: 10 * 60, AEDT: 11 * 60,
-  CST: -6 * 60, CDT: -5 * 60,
-  EST: -5 * 60, EDT: -4 * 60,
-  MST: -7 * 60, MDT: -6 * 60,
-  PST: -8 * 60, PDT: -7 * 60,
+}
+
+function isValidIanaTimeZone(timeZone) {
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone })
+    return true
+  } catch {
+    return false
+  }
 }
 
 function parseIanaHint(text) {
   const m = text.match(/\(([^)]+)\)/)
   if (!m) return null
   const raw = m[1].trim()
-  if (/america\s*-\s*chicago/i.test(raw)) return 'America/Chicago'
-  if (/america\/chicago/i.test(raw)) return 'America/Chicago'
-  if (/australia\s*-\s*sydney/i.test(raw)) return 'Australia/Sydney'
-  if (/australia\/sydney/i.test(raw)) return 'Australia/Sydney'
+  if (raw.includes('/')) return isValidIanaTimeZone(raw) ? raw : null
+  const dash = raw.match(/^([A-Za-z]+)\s*-\s*(.+)$/)
+  if (dash) {
+    const iana = `${dash[1]}/${dash[2].trim().replace(/\s+/g, '_')}`
+    return isValidIanaTimeZone(iana) ? iana : null
+  }
   return null
+}
+
+function getTzOffsetMinutesAt(timeZone, utcMs) {
+  const str = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    timeZoneName: 'longOffset',
+  }).format(new Date(utcMs))
+  const m = str.match(/GMT([+-])(\d{2}):(\d{2})/)
+  if (!m) return 0
+  const sign = m[1] === '+' ? 1 : -1
+  return sign * (parseInt(m[2], 10) * 60 + parseInt(m[3], 10))
+}
+
+function wallClockInZoneToUtcMs(year, month, day, hour, minute, timeZone) {
+  const guess = Date.UTC(year, month - 1, day, hour, minute)
+  let offset = getTzOffsetMinutesAt(timeZone, guess)
+  let utc = guess - offset * 60_000
+  const offset2 = getTzOffsetMinutesAt(timeZone, utc)
+  if (offset2 !== offset) utc = guess - offset2 * 60_000
+  return utc
 }
 
 function toTimeZoneDateString(date, timeZone) {
@@ -318,12 +374,14 @@ function toTimeZoneDateString(date, timeZone) {
     const month = parts.find(p => p.type === 'month')?.value
     const day = parts.find(p => p.type === 'day')?.value
     if (year && month && day) return `${year}-${month}-${day}`
-  } catch {}
+  } catch {
+    // Intl.DateTimeFormat unavailable for the requested zone — fall back below.
+  }
   return date.toISOString().split('T')[0]
 }
 
 function parseAbsoluteDeadline(text, userTimeZone = 'UTC') {
-  const line = text.match(/(?:End\s+Login\s+Date\/Time|test\s+expiry\s+date(?:\/time)?|assessment\s+expires?\s*(?:on|at)?|deadline)\s*[:\-]?\s*([^\n\r]+)/i)
+  const line = text.match(/(?:End\s+Login\s+Date\/Time|test\s+expiry\s+date(?:\/time)?|assessment\s+expires?\s*(?:on|at)?|deadline)\s*[:-]?\s*([^\n\r]+)/i)
   if (!line) return null
 
   const raw = line[1].trim()
@@ -340,25 +398,23 @@ function parseAbsoluteDeadline(text, userTimeZone = 'UTC') {
   if (meridiem === 'PM') hour += 12
   if (!month) return null
 
-  // Prefer explicit GMT offset from known abbreviation.
-  const offsetMin = TZ_ABBR_OFFSETS[abbr]
-  if (offsetMin !== undefined) {
-    const utcMs = Date.UTC(year, month - 1, day, hour, minute) - offsetMin * 60000
+  const bareDate = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+
+  // Prefer IANA zone in parentheses — abbreviations like CST/CDT/SDT collide across regions.
+  const iana = parseIanaHint(raw)
+  if (iana) {
+    const utcMs = wallClockInZoneToUtcMs(year, month, day, hour, minute, iana)
     return toTimeZoneDateString(new Date(utcMs), userTimeZone)
   }
 
-  // Fallback: if a known IANA zone hint appears in parentheses.
-  const iana = parseIanaHint(raw)
-  if (iana) {
-    // Approximation path: interpret the parsed date as local wall-clock in iana via locale roundtrip.
-    // If conversion fails, we still return the source calendar date.
-    try {
-      const naiveUtc = new Date(Date.UTC(year, month - 1, day, hour, minute))
-      return toTimeZoneDateString(naiveUtc, userTimeZone || iana)
-    } catch {}
+  const offsetMin = UNAMBIGUOUS_TZ_ABBR_OFFSETS[abbr]
+  if (offsetMin !== undefined) {
+    const utcMs = Date.UTC(year, month - 1, day, hour, minute) - offsetMin * 60_000
+    return toTimeZoneDateString(new Date(utcMs), userTimeZone)
   }
 
-  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+  // Unknown/ambiguous abbreviation (CST, EDT, SDT, …) — return calendar date only.
+  return bareDate
 }
 
 export function extractDueDate(subject, snippet, emailDate = null, userTimeZone = 'UTC') {
@@ -445,6 +501,24 @@ function isJobAlertEmail(email) {
     }
   }
   return JOB_ALERT_SUBJECT_RE.test(String(email?.subject ?? ''))
+}
+
+// ── Application-channel detection ────────────────────────────────────────────
+// SEEK forwards confirmations from `noreply@s.seek.com.au` and similar — the
+// employer of record is in the body ("submitted to <Company>"), so we don't
+// want SEEK as the company name, but we DO want to track that the user routed
+// through SEEK (so the UI can show a "via SEEK" badge).
+const APPLIED_VIA_RULES = [
+  { id: 'seek', re: /(?:^|\.)(?:s\.)?seek\.com(?:\.au)?$/i },
+]
+
+function detectAppliedVia(from) {
+  const domain = getEmailDomain(from)
+  if (!domain) return null
+  for (const rule of APPLIED_VIA_RULES) {
+    if (rule.re.test(domain)) return rule.id
+  }
+  return null
 }
 
 // ── Company extraction ───────────────────────────────────────────────────────
@@ -694,7 +768,7 @@ function extractCompanyFromDomain(from) {
 function extractCompany(from, subject = '', bodyText = '') {
   // SEEK-style confirmation body: "successfully submitted to COMPANY."
   // More reliable than from-address parsing for SEEK-routed emails
-  const seekBodyMatch = bodyText.match(/successfully submitted to ([^\.\n\r]{2,80})/i)
+  const seekBodyMatch = bodyText.match(/successfully submitted to ([^.\n\r]{2,80})/i)
   if (seekBodyMatch) {
     const co = sanitiseCompanyName(seekBodyMatch[1].trim().replace(/\s+/g, ' '))
     if (co) return co
@@ -772,14 +846,18 @@ function extractRole(subject, company, bodyText = '') {
   }
 
   // SEEK confirmation body: "Your application for ROLE was successfully submitted to COMPANY"
-  // This is the most reliable signal — SEEK's format is highly consistent
-  const seekConfirm = bodyText.match(/your application for ([^\n\r]{3,100}) was successfully submitted/i)
+  // This is the most reliable signal — SEEK's format is highly consistent.
+  // Role can contain parens/slashes (e.g. "IT Support Officer (Service Desk /
+  // Systems / User Support)"), so we go through cleanRoleText to keep
+  // specialisation detail while still stripping location qualifiers.
+  const seekConfirm = bodyText.match(/your application for ([^\n\r]{3,160}) was successfully submitted/i)
   if (seekConfirm) {
-    return { role: seekConfirm[1].trim().replace(/\s+/g, ' ').slice(0, 100), roleSource: 'explicit' }
+    const cleaned = cleanRoleText(seekConfirm[1].trim().replace(/\s+/g, ' '))
+    if (cleaned) return { role: cleaned.slice(0, 140), roleSource: 'explicit' }
   }
 
   // Explicit "ROLE : ..." label (HireVue and similar platforms)
-  const roleLabel = fullText.match(/\bROLE\s*[:\-]\s*([^\n\r]{5,120})/i)
+  const roleLabel = fullText.match(/\bROLE\s*[:-]\s*([^\n\r]{5,120})/i)
   if (roleLabel) {
     return { role: roleLabel[1].trim().replace(/\s+/g, ' ').slice(0, 100), roleSource: 'explicit' }
   }
@@ -828,13 +906,16 @@ function extractRole(subject, company, bodyText = '') {
     if (cleaned) return { role: cleaned.slice(0, 100), roleSource: 'explicit' }
   }
 
-  // "interest in [the] <Role> position at <Company>" — HireVue/Workday templates
-  // e.g. "Thank you for your interest in the Graduate Software Engineer - 2027 position at Quantium."
-  const positionAtMatch = bodyText.match(/interest\s+in\s+(?:the\s+)?([A-Za-z0-9][^.\n\r]{2,90}?)\s+position\s+(?:at|with)\s+/i)
+  // "interest in [the] <Role> position|job|role|opportunity at|with <Company>"
+  // Covers HireVue/Workday "position at" templates as well as SEEK update bodies
+  // ("interest in the IT Support Officer (...) job at eSafety Supplies").
+  // The trailing connector word is captured then dropped so we don't leak
+  // "job" / "position" / "role" into the displayed role string.
+  const positionAtMatch = bodyText.match(/interest\s+in\s+(?:the\s+)?([A-Za-z0-9][^.\n\r]{2,140}?)\s+(?:position|job|role|opportunity)\s+(?:at|with)\s+/i)
   if (positionAtMatch) {
     const candidate = cleanRoleText(positionAtMatch[1].trim().replace(/\s+/g, ' '))
     if (candidate && !/^(our|the|this|a|an)\b/i.test(candidate) && candidate.length >= 4) {
-      return { role: candidate.slice(0, 100), roleSource: 'explicit' }
+      return { role: candidate.slice(0, 140), roleSource: 'explicit' }
     }
   }
 
@@ -869,7 +950,7 @@ function extractRole(subject, company, bodyText = '') {
   role = role.replace(/^\d{4}\s+/, '')
 
   // Strip trailing application ID codes like "0192_02/26"
-  role = role.replace(/\s+\d[\d_/\-]{3,}\s*$/, '').trim()
+  role = role.replace(/\s+\d[\d_/-]{3,}\s*$/, '').trim()
 
   // Strip trailing stage noise words that survive the split
   role = role
@@ -881,7 +962,7 @@ function extractRole(subject, company, bodyText = '') {
   if (company) {
     const compLow = company.toLowerCase()
     if (role.toLowerCase().startsWith(compLow)) {
-      role = role.slice(company.length).replace(/^[\s,:\-]+/, '').trim()
+      role = role.slice(company.length).replace(/^[\s,:-]+/, '').trim()
     }
   }
 
@@ -1236,6 +1317,8 @@ function groupKey(appId, company, role) {
   return rn ? `${cn}:${rn}` : `company:${cn}`
 }
 
+const CONFIDENCE_RANK = { high: 3, medium: 2, low: 1 }
+
 function mergeIntoGroup(existing, incoming) {
   // More advanced stage wins (Rejected always wins)
   const existOrder = STAGE_ORDER[existing.detectedStage] ?? 0
@@ -1244,6 +1327,17 @@ function mergeIntoGroup(existing, incoming) {
     existing.detectedStage = incoming.detectedStage
     existing.confidence = incoming.confidence
     existing.summary = incoming.summary
+  } else if (incomOrder === existOrder) {
+    // Same stage on both sides — upgrade confidence/summary if the new email
+    // carries a higher-signal classification. Previously we discarded the
+    // incoming confidence here, so a "low" applied confirmation followed by a
+    // crisp "thank you for applying" stayed at "low" forever.
+    const incomingRank = CONFIDENCE_RANK[incoming.confidence] ?? 0
+    const existingRank = CONFIDENCE_RANK[existing.confidence] ?? 0
+    if (incomingRank > existingRank) {
+      existing.confidence = incoming.confidence
+      if (incoming.summary) existing.summary = incoming.summary
+    }
   }
   // Earlier due date wins
   if (incoming.dueDate && (!existing.dueDate || incoming.dueDate < existing.dueDate)) {
@@ -1252,6 +1346,10 @@ function mergeIntoGroup(existing, incoming) {
   // completed beats pending (any evidence of completion overrides)
   if (incoming.assessmentStatus === 'completed') existing.assessmentStatus = 'completed'
   else if (incoming.assessmentStatus === 'pending' && !existing.assessmentStatus) existing.assessmentStatus = 'pending'
+  // appliedVia: any source carrying a channel id wins (e.g. SEEK confirmation
+  // arriving alongside a direct ATS email still means the application was
+  // routed through SEEK).
+  if (incoming.appliedVia && !existing.appliedVia) existing.appliedVia = incoming.appliedVia
   // Prefer the most specific role label: replace umbrella/noisy with explicit
   // when the incoming side has it.
   const existingNoisy = isNoisyRole(existing.role ?? '') || isUmbrellaRole(existing.role ?? '')
@@ -1410,6 +1508,7 @@ export async function classifyEmails(emails, applications, knownIds = [], userTi
 
     const isAssessmentStage = stage === 'Online Assessment' || stage === 'Video Interview'
     const assessmentStatus = isAssessmentStage ? detectAssessmentStatus(email.subject, bodyOrSnippet) : null
+    const appliedVia = detectAppliedVia(email.from)
 
     const resolvedCompany = company ?? inferCompanyFromSubject(email.subject) ?? 'Unknown'
     const result = {
@@ -1422,6 +1521,7 @@ export async function classifyEmails(emails, applications, knownIds = [], userTi
       summary: STAGE_SUMMARIES[stage],
       dueDate,
       assessmentStatus,
+      appliedVia,
       sourceEmails: [{
         id: email.id,
         subject: email.subject,
@@ -1444,9 +1544,12 @@ export async function classifyEmails(emails, applications, knownIds = [], userTi
     console.log(`[classifier] ${resolvedCompany} → ${stage} (${confidence})${dueDate ? ` due:${dueDate}` : ''} | "${email.subject}"`)
   }
 
+  // Strip internal-only bookkeeping fields (`hasFresh` decides visibility,
+  // `__drop` marks groups consolidated into a sibling) before returning to
+  // the API consumer. Underscore-prefixed names tell ESLint they're discards.
   const results = consolidateGroups(Array.from(groups.values()))
     .filter(r => r.hasFresh)
-    .map(({ hasFresh, __drop, ...rest }) => rest)
+    .map(({ hasFresh: _hasFresh, __drop: _drop, ...rest }) => rest)
 
   if (skippedAlerts > 0)
     console.log(`[classifier] Filtered ${skippedAlerts} job-alert/marketing email(s)`)

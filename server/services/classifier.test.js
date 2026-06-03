@@ -129,6 +129,41 @@ describe('classifyEmails', () => {
     expect(due).toBe('2026-05-12')
   })
 
+  it('prefers IANA hint over ambiguous abbreviations like CST (US Central vs China)', () => {
+    const due = extractDueDate(
+      'Assessment deadline',
+      'Deadline: 11 May 2026 06:40 PM CST (Australia - Sydney)',
+      '2026-05-01T12:00:00.000Z',
+      'Australia/Sydney'
+    )
+    expect(due).toBe('2026-05-11')
+  })
+
+  it('does not treat ambiguous abbrev alone (CDT/SDT) as a fixed offset — uses calendar date', () => {
+    const due = extractDueDate(
+      'Assessment',
+      'Deadline: 11 May 2026 06:40 PM CDT',
+      '2026-05-01T12:00:00.000Z',
+      'Australia/Sydney'
+    )
+    expect(due).toBe('2026-05-11')
+  })
+
+  it('does not extract due dates from "due to high volume" rejection boilerplate', () => {
+    expect(extractDueDate(
+      'Application update',
+      'Due to the high volume of applications we are unable to provide individual feedback.',
+      '2026-05-01T12:00:00.000Z',
+      'Australia/Sydney'
+    )).toBeNull()
+    expect(extractDueDate(
+      'Assessment reminder',
+      'Your online assessment is due 15 May 2026',
+      '2026-05-01T12:00:00.000Z',
+      'Australia/Sydney'
+    )).toBe('2026-05-15')
+  })
+
   it('updates matched application to Rejected for "deemed unsuccessful" outcome emails', async () => {
     const applications = [
       { id: 'air-1', company: 'Company Radar', role: 'Control Trainee', stage: 'Online Assessment' },
@@ -943,5 +978,97 @@ At this time, we've decided to pursue other candidates who more closely match th
     const roles = results.map((r) => r.role.toLowerCase()).sort()
     expect(roles[0]).toMatch(/sdet/)
     expect(roles[1]).toMatch(/test analyst/)
+  })
+
+  it('SEEK confirmation: company is the employer (not SEEK), role from body, appliedVia=seek', async () => {
+    // Real SEEK Applications confirmation. The user routes through SEEK to
+    // many different employers, so SEEK itself must never be the company —
+    // it's a channel marker (`appliedVia: 'seek'`) attached to the result.
+    const emails = [
+      {
+        id: 'seek-1',
+        subject: 'Your application was successfully submitted',
+        from: 'SEEK Applications <noreply@s.seek.com.au>',
+        snippet: 'Your application for IT Support Engineer was successfully submitted to Adept IT Solutions.',
+        bodyText: 'Hi Ziqi, Your application for IT Support Engineer was successfully submitted to Adept IT Solutions. Each employer recruitment process is different, so you might not always hear from them.',
+        date: '2026-05-09T08:03:00.000Z',
+      },
+    ]
+    const { results } = await classifyEmails(emails, [], [])
+    expect(results).toHaveLength(1)
+    expect(results[0].company).toBe('Adept IT Solutions')
+    expect(results[0].role).toBe('IT Support Engineer')
+    expect(results[0].detectedStage).toBe('Applied')
+    expect(results[0].appliedVia).toBe('seek')
+  })
+
+  it('SEEK update/rejection: preserves parenthetical role spec, strips trailing "job"', async () => {
+    // Real SEEK "Application update" email — soft rejection ("looks unlikely
+    // your application will progress"). The role lives inside parentheses and
+    // the body sandwiches it between "interest in the <ROLE> job at <Co>".
+    // We must (a) keep the specialisation in parens, (b) drop the trailing
+    // "job" word, (c) detect Rejected stage, (d) tag appliedVia=seek.
+    const emails = [
+      {
+        id: 'seek-update-1',
+        subject: 'Application update for IT Support Officer (Service Desk / Systems / User Support) at eSafety Supplies',
+        from: 'SEEK Applications <noreply@s.seek.com.au>',
+        snippet: 'Thank you for your interest in the IT Support Officer.',
+        bodyText: 'Hi Ziqi, Thank you for your interest in the IT Support Officer (Service Desk / Systems / User Support) job at eSafety Supplies. Unfortunately, it looks unlikely that your application will progress further. You may or may not still hear back from the employer.',
+        date: '2026-05-10T09:50:00.000Z',
+      },
+    ]
+    const { results } = await classifyEmails(emails, [], [])
+    expect(results).toHaveLength(1)
+    expect(results[0].company).toBe('eSafety Supplies')
+    expect(results[0].role).toBe('IT Support Officer (Service Desk / Systems / User Support)')
+    expect(results[0].detectedStage).toBe('Rejected')
+    expect(results[0].appliedVia).toBe('seek')
+  })
+
+  it('mergeIntoGroup upgrades confidence when same stage arrives with a stronger signal', async () => {
+    // Two Applied confirmations for the same company. The first has a
+    // generic body ("we got it"), the second uses an explicit "Thank you
+    // for applying" header — the second deserves a confidence bump.
+    // Without the same-stage upgrade fix, the merged group stayed at "low".
+    const emails = [
+      {
+        id: 'low-1',
+        subject: 'Application received',
+        from: 'Acme HR <noreply@acmecorp.example>',
+        snippet: 'Application received.',
+        bodyText: 'Application received.',
+        date: '2026-05-01T00:00:00.000Z',
+      },
+      {
+        id: 'high-1',
+        subject: 'Thank you for applying',
+        from: 'Acme HR <noreply@acmecorp.example>',
+        snippet: 'Thank you for applying for the Software Engineer position at Acme.',
+        bodyText: 'Thank you for applying for the Software Engineer position at Acme.',
+        date: '2026-05-02T00:00:00.000Z',
+      },
+    ]
+    const { results } = await classifyEmails(emails, [], [])
+    expect(results).toHaveLength(1)
+    expect(results[0].detectedStage).toBe('Applied')
+    // Confidence must reflect the strongest signal across both emails.
+    expect(results[0].confidence).toBe('high')
+  })
+
+  it('appliedVia is null for direct ATS senders (no SEEK in chain)', async () => {
+    const emails = [
+      {
+        id: 'direct-1',
+        subject: 'Application received',
+        from: 'Atlassian Careers <careers@atlassian.com>',
+        snippet: 'Thank you for applying.',
+        bodyText: 'Thank you for applying for the Software Engineer position at Atlassian.',
+        date: '2026-05-01T00:00:00.000Z',
+      },
+    ]
+    const { results } = await classifyEmails(emails, [], [])
+    expect(results).toHaveLength(1)
+    expect(results[0].appliedVia).toBeNull()
   })
 })

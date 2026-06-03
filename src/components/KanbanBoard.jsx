@@ -3,7 +3,7 @@ import { Briefcase, Plus } from 'lucide-react'
 import { STAGES, STAGE_COLORS } from '../data/mockData'
 import ApplicationCard from './ApplicationCard'
 
-function KanbanColumn({ stage, apps, onEdit, onDelete, onMove, onUpdate, onCardClick, onDrop, dragOverStage, setDragOverStage, onDragStart }) {
+function KanbanColumn({ stage, apps, onEdit, onDelete, onMove, onUpdate, onCardClick, onDrop, dragOverStage, setDragOverStage, onDragStart, onDragEnd }) {
   const sc = STAGE_COLORS[stage]
   const isOver = dragOverStage === stage
 
@@ -36,6 +36,7 @@ function KanbanColumn({ stage, apps, onEdit, onDelete, onMove, onUpdate, onCardC
             key={app.id}
             draggable
             onDragStart={e => { e.dataTransfer.setData('appId', app.id); onDragStart(app.id) }}
+            onDragEnd={onDragEnd}
           >
             <ApplicationCard app={app} onEdit={onEdit} onDelete={onDelete} onMove={onMove} onUpdate={onUpdate} onClick={onCardClick} />
           </div>
@@ -93,6 +94,14 @@ export default function KanbanBoard({ applications, onEdit, onDelete, onMove, on
 
   const handleDragStart = useCallback((id) => { draggedIdRef.current = id }, [])
 
+  // Always clear drag state on end — covers Esc-cancel, drop-outside-column,
+  // touch interruption etc. Previously these paths left `draggedIdRef` set,
+  // so a follow-up click on any column could re-fire `onMove` with stale id.
+  const handleDragEnd = useCallback(() => {
+    draggedIdRef.current = null
+    setDragOverStage(null)
+  }, [])
+
   const handleDrop = useCallback((targetStage) => {
     if (draggedIdRef.current) {
       onMove(draggedIdRef.current, targetStage)
@@ -126,6 +135,7 @@ export default function KanbanBoard({ applications, onEdit, onDelete, onMove, on
           onUpdate={onUpdate}
           onCardClick={onCardClick}
           onDrop={handleDrop}
+          onDragEnd={handleDragEnd}
           dragOverStage={dragOverStage}
           setDragOverStage={setDragOverStage}
           onDragStart={handleDragStart}

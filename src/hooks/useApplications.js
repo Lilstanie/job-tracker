@@ -1,5 +1,6 @@
 import { useReducer, useCallback, useEffect, useMemo } from 'react'
 import { genId } from '../data/mockData'
+import { daysUntilDeadline } from '../utils/time'
 
 const STORAGE_KEY = 'trackr-apps-v1'
 
@@ -27,6 +28,27 @@ function loadFromStorage() {
   return [] // empty board by default — no mock data
 }
 
+// Set externally by `useApplications` so the hook stays render-agnostic but
+// can still surface a one-shot toast when persistence breaks (typically
+// QuotaExceededError after thousands of applications, or private-mode browsers
+// rejecting localStorage). Without this hook, users silently lost data.
+let storageErrorListener = null
+export function _setStorageErrorListener(fn) { storageErrorListener = fn }
+
+let lastStorageErrorAt = 0
+function reportStorageError(err) {
+  // Throttle to once per minute so a save loop doesn't spam toasts.
+  const now = Date.now()
+  if (now - lastStorageErrorAt < 60_000) return
+  lastStorageErrorAt = now
+  if (typeof storageErrorListener === 'function') {
+    const isQuota = err?.name === 'QuotaExceededError' || /quota/i.test(err?.message ?? '')
+    storageErrorListener(isQuota
+      ? 'Browser storage is full — recent changes may not persist. Export or clear archived apps to free space.'
+      : 'Could not save to local storage — changes will not persist across reloads.')
+  }
+}
+
 function saveToStorage(state) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
@@ -34,7 +56,9 @@ function saveToStorage(state) {
     localStorage.setItem('trackr-applications', JSON.stringify(
       state.map(({ id, company, role, stage }) => ({ id, company, role, stage }))
     ))
-  } catch { /* private mode / quota */ }
+  } catch (err) {
+    reportStorageError(err)
+  }
 }
 
 function reducer(state, action) {
@@ -140,13 +164,11 @@ export function useApplications() {
   // next 7 days from now". Kept in a useCallback (NOT useMemo) because
   // useMemo's purity rule would flag Date.now(), and the work is cheap.
   const getStats = useCallback(() => {
-    const now = Date.now()
-    const in7d = now + 7 * 86_400_000
     let urgentDeadlines = 0
     for (const a of applications) {
       if (!a.deadline) continue
-      const t = Date.parse(a.deadline)
-      if (Number.isFinite(t) && t >= now && t <= in7d) urgentDeadlines++
+      const days = daysUntilDeadline(a.deadline)
+      if (days != null && days >= 0 && days <= 7) urgentDeadlines++
     }
     return { ...baseStats, urgentDeadlines }
   }, [applications, baseStats])

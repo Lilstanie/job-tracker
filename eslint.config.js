@@ -14,8 +14,28 @@ export default defineConfig([
       reactRefresh.configs.vite,
     ],
     languageOptions: {
+      // Default to browser; server files override below.
       globals: globals.browser,
       parserOptions: { ecmaFeatures: { jsx: true } },
+    },
+    rules: {
+      // Allow `_foo` as an intentional discard for destructured/unused values
+      // (e.g. `const { hasFresh: _hasFresh, ...rest } = obj`).
+      'no-unused-vars': ['error', {
+        argsIgnorePattern: '^_',
+        varsIgnorePattern: '^_',
+        caughtErrorsIgnorePattern: '^_',
+        destructuredArrayIgnorePattern: '^_',
+      }],
+    },
+  },
+  {
+    // Node-side code (Express server, classifier services, tests) needs
+    // process / Buffer / __dirname etc. Without these globals, lint reports
+    // false-positive `no-undef` errors on every server file.
+    files: ['server/**/*.{js,jsx}', '**/*.test.{js,jsx}', 'vite.config.{js,ts}'],
+    languageOptions: {
+      globals: { ...globals.node },
     },
   },
 ])

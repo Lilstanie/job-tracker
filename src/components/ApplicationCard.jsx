@@ -1,6 +1,7 @@
 import { Edit2, Archive, ChevronRight } from 'lucide-react'
 import { STAGE_COLORS, STAGES } from '../data/mockData'
 import { relativeTime, deadlineCountdown, formatDate } from '../utils/time'
+import AppliedViaBadge from './AppliedViaBadge'
 
 function Avatar({ company }) {
   const colors = ['#6c63ff', '#3b82f6', '#22c55e', '#f59e0b', '#ec4899', '#14b8a6', '#f97316', '#8b5cf6']
@@ -94,8 +95,11 @@ export default function ApplicationCard({ app, onEdit, onDelete, onMove, onUpdat
         <div className="flex items-start gap-2 mb-2">
           <Avatar company={app.company} />
           <div className="flex-1 min-w-0">
-            <div className="font-semibold text-sm leading-tight truncate" style={{ color: '#e2e2e8' }}>
-              {app.company}
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="font-semibold text-sm leading-tight truncate" style={{ color: '#e2e2e8' }}>
+                {app.company}
+              </span>
+              <AppliedViaBadge via={app.appliedVia} size="xs" />
             </div>
             {app.role ? (
               <div

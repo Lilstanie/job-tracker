@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { relativeTime, deadlineCountdown, formatDate, formatDateTime } from './time.js'
+import { relativeTime, deadlineCountdown, daysUntilDeadline, formatDate, formatDateTime } from './time.js'
 
 const FIXED_NOW = new Date('2026-05-08T10:00:00Z').getTime()
 
@@ -20,8 +20,11 @@ describe('time utilities', () => {
       expect(relativeTime(new Date(FIXED_NOW - 400 * 86_400_000).toISOString())).toBe('1y ago')
     })
 
-    it('returns "Today" for future dates rather than negative "-Nd ago"', () => {
-      expect(relativeTime(new Date(FIXED_NOW + 5 * 86_400_000).toISOString())).toBe('Today')
+    it('returns forward-looking copy for future dates (in Xd / Tomorrow), not negative "-Nd ago"', () => {
+      expect(relativeTime(new Date(FIXED_NOW + 86_400_000).toISOString())).toBe('Tomorrow')
+      expect(relativeTime(new Date(FIXED_NOW + 5 * 86_400_000).toISOString())).toBe('in 5d')
+      expect(relativeTime(new Date(FIXED_NOW + 14 * 86_400_000).toISOString())).toBe('in 2w')
+      expect(relativeTime(new Date(FIXED_NOW + 60 * 86_400_000).toISOString())).toBe('in 2mo')
     })
 
     it('returns "" for null / undefined / "" / invalid date strings', () => {
@@ -33,7 +36,7 @@ describe('time utilities', () => {
     })
   })
 
-  describe('deadlineCountdown', () => {
+  describe('daysUntilDeadline / deadlineCountdown', () => {
     it('marks past dates as Expired (urgent)', () => {
       expect(deadlineCountdown(new Date(FIXED_NOW - 86_400_000).toISOString())).toEqual({ label: 'Expired', urgent: true })
     })
@@ -46,6 +49,25 @@ describe('time utilities', () => {
       expect(deadlineCountdown(new Date(FIXED_NOW + 30 * 86_400_000).toISOString())).toBeNull()
       expect(deadlineCountdown(null)).toBeNull()
       expect(deadlineCountdown('garbage')).toBeNull()
+    })
+
+    it('treats YYYY-MM-DD as a local calendar day (still due on deadline evening)', () => {
+      const [y, m, d] = '2026-05-08'.split('-').map(Number)
+      const deadlineLocal = new Date(y, m - 1, d).getTime()
+      vi.setSystemTime(deadlineLocal + 23 * 3600_000)
+      expect(daysUntilDeadline('2026-05-08')).toBe(0)
+      expect(deadlineCountdown('2026-05-08')).toEqual({ label: 'Due today', urgent: true })
+      vi.setSystemTime(deadlineLocal + 25 * 3600_000)
+      expect(daysUntilDeadline('2026-05-08')).toBe(-1)
+      expect(deadlineCountdown('2026-05-08')).toEqual({ label: 'Expired', urgent: true })
+    })
+
+    it('counts calendar days for date-only strings, not UTC midnight', () => {
+      const [y, m, d] = '2026-05-10'.split('-').map(Number)
+      const deadlineLocal = new Date(y, m - 1, d).getTime()
+      vi.setSystemTime(deadlineLocal - 2 * 86_400_000)
+      expect(daysUntilDeadline('2026-05-10')).toBe(2)
+      expect(deadlineCountdown('2026-05-10')).toEqual({ label: '2d left', urgent: true })
     })
   })
 
