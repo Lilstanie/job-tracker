@@ -12,6 +12,8 @@ import {
 
 const router = Router()
 
+const GMAIL_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly'
+
 console.log(`[gmail] Session store: ${usingRedisStore() ? 'Upstash Redis' : 'in-memory fallback'}`)
 
 function makeOAuthClient() {
@@ -41,7 +43,7 @@ router.get('/auth', (_req, res) => {
     access_type: 'offline',
     prompt: 'consent',
     scope: [
-      'https://www.googleapis.com/auth/gmail.readonly',
+      GMAIL_SCOPE,
       'https://www.googleapis.com/auth/userinfo.profile',
       'https://www.googleapis.com/auth/userinfo.email',
     ],
@@ -58,6 +60,16 @@ router.get('/callback', async (req, res) => {
   try {
     const oauth2Client = makeOAuthClient()
     const { tokens } = await oauth2Client.getToken(code)
+
+    // Google's consent screen lets users untick individual scopes. Sign-in
+    // still succeeds without Gmail access, so reject it here instead of
+    // failing later on the first Gmail API call.
+    const granted = (tokens.scope ?? '').split(' ')
+    if (!granted.includes(GMAIL_SCOPE)) {
+      console.warn('[gmail/callback] Gmail scope not granted. Granted scopes:', tokens.scope)
+      return res.redirect(`${frontend}/?gmailError=missing_scope`)
+    }
+
     oauth2Client.setCredentials(tokens)
 
     // Fetch Google profile (name, email, picture)
@@ -147,6 +159,15 @@ router.post('/sync', async (req, res) => {
     if (err.message?.includes('invalid_grant') || err.status === 401) {
       await deleteSession(syncToken)
       return res.status(401).json({ error: 'Gmail session expired — please reconnect.', code: 'session_expired' })
+    }
+    // Token was granted without Gmail access (scope unticked at consent, or an
+    // older session). Retrying can't help — the user must reconnect.
+    if ((err.code === 403 || err.status === 403) && /insufficient.*scope/i.test(err.message ?? '')) {
+      await deleteSession(syncToken)
+      return res.status(403).json({
+        error: 'Gmail read permission was not granted — please reconnect and tick the Gmail checkbox.',
+        code: 'reconnect_required',
+      })
     }
     if (err.code === 429 || err.status === 429 || /rateLimitExceeded|userRateLimitExceeded/i.test(err.message ?? '')) {
       return res.status(429).json({ error: 'Gmail rate limit hit — try again in a minute.', code: 'rate_limited' })

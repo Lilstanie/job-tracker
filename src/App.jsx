@@ -68,11 +68,16 @@ export default function App() {
       // Restrict to the small set of error codes the OAuth callback emits so
       // an attacker can't inject arbitrary text (and prevent any HTML/JS by
       // hard-capping length and stripping non-printable characters).
-      const ALLOWED_ERRORS = new Set(['access_denied', 'token_exchange_failed'])
+      const ALLOWED_ERRORS = new Set(['access_denied', 'token_exchange_failed', 'missing_scope'])
       const safe = ALLOWED_ERRORS.has(error)
         ? error
         : String(error).replace(/[^a-z0-9_-]/gi, '').slice(0, 40) || 'unknown'
-      showToast(`Gmail connection failed: ${safe}`, 'error')
+      if (safe === 'missing_scope') {
+        showToast('Gmail access was not granted — reconnect and tick the Gmail checkbox.', 'error')
+      } else {
+        showToast(`Gmail connection failed: ${safe}`, 'error')
+      }
+      window.history.replaceState({}, '', window.location.pathname)
     }
   }, [showToast])
 

@@ -475,6 +475,7 @@ export default function GmailModal({ onClose, syncToken, profile, onDisconnected
   const [skippedKnown, setSkippedKnown] = useState(0)
   const [autoAppliedCount, setAutoAppliedCount] = useState(0)
   const [errorMsg, setErrorMsg] = useState('')
+  const [needsReconnect, setNeedsReconnect] = useState(false)
   const [days, setDays] = useState(30)
   const [debugSyncJson, setDebugSyncJson] = useState(() => localStorage.getItem('trackr-debug-sync-json') === 'true')
   const [lastSyncJson, setLastSyncJson] = useState(null)
@@ -523,6 +524,13 @@ export default function GmailModal({ onClose, syncToken, profile, onDisconnected
     setView('idle')
   }
 
+  // Drop the unusable session and restart OAuth (prompt=consent re-shows
+  // the scope checkboxes).
+  const handleReconnect = () => {
+    onDisconnected()
+    handleConnect()
+  }
+
   // Helper: parse a JSON-encoded localStorage value, returning the fallback
   // and self-healing the entry if the stored value is corrupt. This prevents
   // a single bad write (or manual dev tinkering) from breaking sync forever.
@@ -559,7 +567,12 @@ export default function GmailModal({ onClose, syncToken, profile, onDisconnected
         }),
       })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.error ?? 'Sync failed')
+      if (!res.ok) {
+        // The stored token can't be fixed by retrying — the user must
+        // re-authorize, so the error view offers Reconnect instead of Try Again.
+        setNeedsReconnect(data.code === 'session_expired' || data.code === 'reconnect_required')
+        throw new Error(data.error ?? 'Sync failed')
+      }
       setLastSyncJson(data)
       if (debugSyncJson) {
         console.log('[Gmail Sync JSON]', data)
@@ -664,11 +677,11 @@ export default function GmailModal({ onClose, syncToken, profile, onDisconnected
             <XCircle size={32} style={{ color: '#ef4444' }} />
             <p className="text-sm text-center" style={{ color: '#ef4444' }}>{errorMsg}</p>
             <button
-              onClick={() => setView('ready')}
+              onClick={needsReconnect ? handleReconnect : () => setView('ready')}
               className="text-sm px-4 py-2 rounded-lg"
               style={{ background: '#2a2a38', color: '#9ca3af', border: 'none', cursor: 'pointer' }}
             >
-              Try Again
+              {needsReconnect ? 'Reconnect Gmail' : 'Try Again'}
             </button>
           </div>
         )}
